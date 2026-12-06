@@ -1,0 +1,362 @@
+From 579a1e82340bde234e89af8b380292b435d52f30 Mon Sep 17 00:00:00 2001
+From: dhayanithi-svaromance <dhayanithi-svaromance@users.noreply.github.com>
+Date: Tue, 25 Aug 2026 11:06:17 +0530
+Subject: [PATCH] refactor: move rmvpe high-register knobs from env vars to
+ assets/config.json
+
+Review feedback on #1274: Applio exposes user settings through
+assets/config.json and the Settings tab, not environment variables.
+
+- New "rmvpe_high_register" section in config_template.json
+  (enabled / mode / f0_ceil; same defaults as before, disabled = stock).
+- RMVPE reads the section on construction (missing file or keys fall
+  back to disabled) and accepts a high_register= override dict.
+- Feature extraction pins mode "true_pitch" through the override instead
+  of os.environ.setdefault; the realtime pipeline passes enabled=False
+  (it hands a tensor to a patched infer_from_audio, so the numpy-based
+  corrector could never apply there and would have failed with the env
+  var set).
+- Settings > General: enable checkbox, mode radio and ceiling slider,
+  saved on change like the other toggles; strings added to en_US.json.
+- Mode value "true" renamed to "true_pitch" to avoid confusion with a
+  JSON boolean.
+---
+ assets/config_template.json                   |  5 ++
+ assets/i18n/languages/en_US.json              |  9 +-
+ rvc/lib/predictors/f0.py                      | 55 +++++++++---
+ rvc/realtime/pipeline.py                      |  4 +
+ rvc/train/extract/extract.py                  | 13 ++-
+ tabs/settings/sections/rmvpe_high_register.py | 85 +++++++++++++++++++
+ tabs/settings/settings.py                     |  2 +
+ 7 files changed, 157 insertions(+), 16 deletions(-)
+ create mode 100644 tabs/settings/sections/rmvpe_high_register.py
+
+diff --git a/assets/config_template.json b/assets/config_template.json
+index bad2fa0..d797bab 100644
+--- a/assets/config_template.json
++++ b/assets/config_template.json
+@@ -12,6 +12,11 @@
+   "version": "3.6.4",
+   "model_author": "None",
+   "precision": "fp16",
++  "rmvpe_high_register": {
++    "enabled": false,
++    "mode": "true_pitch",
++    "f0_ceil": 1250
++  },
+   "realtime": {
+     "input_device": "",
+     "output_device": "",
+diff --git a/assets/i18n/languages/en_US.json b/assets/i18n/languages/en_US.json
+index 6a40653..7c72860 100644
+--- a/assets/i18n/languages/en_US.json
++++ b/assets/i18n/languages/en_US.json
+@@ -76,6 +76,7 @@
+     "Compressor Release ms": "Compressor Release ms",
+     "Compressor Threshold dB": "Compressor Threshold dB",
+     "Convert": "Convert",
++    "Correction mode": "Correction mode",
+     "Crossfade Overlap Size (s)": "Crossfade Overlap Size (s)",
+     "Custom Embedder": "Custom Embedder",
+     "Custom Pretrained": "Custom Pretrained",
+@@ -103,6 +104,7 @@
+     "Enable ASIO": "Enable ASIO",
+     "Enable ASIO driver support. (Requires restarting Applio)": "Enable ASIO driver support. (Requires restarting Applio)",
+     "Enable Applio integration with Discord presence": "Enable Applio integration with Discord presence",
++    "Enable RMVPE high-register correction": "Enable RMVPE high-register correction",
+     "Enable VAD": "Enable VAD",
+     "Enable formant shifting. Used for male to female and vice-versa convertions.": "Enable formant shifting. Used for male to female and vice-versa convertions.",
+     "Enable model/index list filter": "Enable model/index list filter",
+@@ -132,8 +134,10 @@
+     "Extract F0 Curve": "Extract F0 Curve",
+     "Extract Features": "Extract Features",
+     "F0 Curve": "F0 Curve",
++    "F0 ceiling (Hz)": "F0 ceiling (Hz)",
+     "File to Speech": "File to Speech",
+     "Filter": "Filter",
++    "Fixes the octave errors rmvpe.pt makes above ~1040 Hz (flutes, high strings, whistle register) with a second pass on octave-down-resampled audio. Off by default; when disabled RMVPE behaves exactly as before.": "Fixes the octave errors rmvpe.pt makes above ~1040 Hz (flutes, high strings, whistle register) with a second pass on octave-down-resampled audio. Off by default; when disabled RMVPE behaves exactly as before.",
+     "Folder Name": "Folder Name",
+     "Formant Shifting": "Formant Shifting",
+     "Fresh Training": "Fresh Training",
+@@ -145,6 +149,7 @@
+     "General": "General",
+     "Generate Index": "Generate Index",
+     "Get information about the audio": "Get information about the audio",
++    "Highest pitch written in true_pitch mode. Models trained on stock RMVPE labels cannot synthesize above ~1250 Hz; raise it only for models trained with the correction enabled.": "Highest pitch written in true_pitch mode. Models trained on stock RMVPE labels cannot synthesize above ~1250 Hz; raise it only for models trained with the correction enabled.",
+     "I agree to the terms of use": "I agree to the terms of use",
+     "Increase or decrease TTS speed.": "Increase or decrease TTS speed.",
+     "Index Algorithm": "Index Algorithm",
+@@ -230,6 +235,7 @@
+     "Protect Voiceless Consonants": "Protect Voiceless Consonants",
+     "Pth file": "Pth file",
+     "Quefrency for formant shifting": "Quefrency for formant shifting",
++    "RMVPE high-register correction": "RMVPE high-register correction",
+     "Realtime": "Realtime",
+     "Realtime not started.": "Realtime not started.",
+     "Record Audio (Optional)": "Record Audio (Optional)",
+@@ -373,5 +379,6 @@
+     "Volume level below which audio is treated as silence and not processed. Helps to save CPU resources and reduce background noise.": "Volume level below which audio is treated as silence and not processed. Helps to save CPU resources and reduce background noise.",
+     "Warming up... ({} blocks remaining)": "Warming up... ({} blocks remaining)",
+     "You can also use a custom path.": "You can also use a custom path.",
+-    "[Support](https://discord.gg/wY7gmqTyEV) — [GitHub](https://github.com/IAHispano/Applio)": "[Support](https://discord.gg/wY7gmqTyEV) — [GitHub](https://github.com/IAHispano/Applio)"
++    "[Support](https://discord.gg/wY7gmqTyEV) — [GitHub](https://github.com/IAHispano/Applio)": "[Support](https://discord.gg/wY7gmqTyEV) — [GitHub](https://github.com/IAHispano/Applio)",
++    "true_pitch writes the real pitch, capped at the F0 ceiling. fold only repairs wrong-octave frames using half-pitch drives; use it with models trained on uncorrected labels to keep their timbre.": "true_pitch writes the real pitch, capped at the F0 ceiling. fold only repairs wrong-octave frames using half-pitch drives; use it with models trained on uncorrected labels to keep their timbre."
+ }
+diff --git a/rvc/lib/predictors/f0.py b/rvc/lib/predictors/f0.py
+index 57cc4f5..6a8fcea 100644
+--- a/rvc/lib/predictors/f0.py
++++ b/rvc/lib/predictors/f0.py
+@@ -1,4 +1,5 @@
+ import os
++import json
+ import torch
+ 
+ from rvc.lib.predictors.RMVPE import RMVPE0Predictor
+@@ -7,12 +8,44 @@ import torchcrepe
+ import numpy as np
+ import librosa
+ 
++# Defaults for the "rmvpe_high_register" section of assets/config.json
++# (edited from the Settings tab; see assets/config_template.json).
++HIGH_REGISTER_DEFAULTS = {"enabled": False, "mode": "true_pitch", "f0_ceil": 1250.0}
++
++
++def load_high_register_settings():
++    # Missing file, malformed JSON or missing keys fall back to the defaults
++    # (corrector disabled), so RMVPE keeps stock behaviour outside the UI.
++    settings = dict(HIGH_REGISTER_DEFAULTS)
++    try:
++        with open(os.path.join("assets", "config.json"), "r", encoding="utf-8") as f:
++            section = json.load(f).get("rmvpe_high_register")
++        if isinstance(section, dict):
++            settings.update(section)
++    except (FileNotFoundError, json.JSONDecodeError):
++        pass
++    return settings
++
+ 
+ class RMVPE:
+-    def __init__(self, device, model_name="rmvpe.pt", sample_rate=16000, hop_size=160):
++    def __init__(
++        self,
++        device,
++        model_name="rmvpe.pt",
++        sample_rate=16000,
++        hop_size=160,
++        high_register=None,
++    ):
+         self.device = device
+         self.sample_rate = sample_rate
+         self.hop_size = hop_size
++        # high_register: settings for the high-register corrector (keys:
++        # enabled, mode, f0_ceil). None reads them from assets/config.json;
++        # callers pass a dict to override (extraction pins the mode, realtime
++        # disables it).
++        if high_register is None:
++            high_register = load_high_register_settings()
++        self.high_register = {**HIGH_REGISTER_DEFAULTS, **high_register}
+         self.model = RMVPE0Predictor(
+             os.path.join("rvc", "models", "predictors", model_name),
+             device=self.device,
+@@ -20,7 +53,7 @@ class RMVPE:
+ 
+     def get_f0(self, x, filter_radius=0.03):
+         f0 = self.model.infer_from_audio(x, thred=filter_radius)
+-        if os.environ.get("RMVPE_HIGH_FIX", "0") == "1":
++        if self.high_register["enabled"]:
+             f0 = self._fix_high_register(x, f0, filter_radius)
+         return f0
+ 
+@@ -31,14 +64,14 @@ class RMVPE:
+         # pass on octave-down-resampled audio reads those registers correctly;
+         # it is used only to fix the octave class of the normal pass, keeping
+         # the normal 10 ms contour wherever it already agrees.
+-        # RMVPE_HIGH_MODE=true (default) writes the true pitch, capped at
+-        # RMVPE_F0_CEIL (default 1250 Hz) because RVC models trained on stock
+-        # rmvpe labels cannot synthesize above that and collapse; above the
+-        # ceiling stock's octave-down drive is kept (the vocoder folds its
+-        # harmonics back up). RMVPE_HIGH_MODE=fold is a compatibility mode for
+-        # such models: it fixes only wrong-pitch-class frames, using half the
+-        # true pitch so every drive stays in the model's trained register.
+-        ceil = float(os.environ.get("RMVPE_F0_CEIL", "1250"))
++        # Mode "true_pitch" (default) writes the true pitch, capped at f0_ceil
++        # (default 1250 Hz) because RVC models trained on stock rmvpe labels
++        # cannot synthesize above that and collapse; above the ceiling stock's
++        # octave-down drive is kept (the vocoder folds its harmonics back up).
++        # Mode "fold" is a compatibility mode for such models: it fixes only
++        # wrong-pitch-class frames, using half the true pitch so every drive
++        # stays in the model's trained register.
++        ceil = float(self.high_register["f0_ceil"])
+         guide = self._half_speed_guide(x, len(normal), thred)
+         out = normal.copy()
+         nv, gv = normal > 0, guide > 0
+@@ -49,7 +82,7 @@ class RMVPE:
+         c_double[both] = np.abs(1200.0 * np.log2(2.0 * normal[both] / guide[both]))
+         agree = both & (c_keep < gate)
+         cand_dbl = both & ~agree & (c_double < gate)
+-        if os.environ.get("RMVPE_HIGH_MODE", "true") == "fold":
++        if self.high_register["mode"] == "fold":
+             fold_other = (both & ~agree & ~cand_dbl) & (guide >= 990.0)
+             fold_fill = (~nv) & gv & (guide >= 900.0)
+             out[fold_other] = guide[fold_other] / 2.0
+diff --git a/rvc/realtime/pipeline.py b/rvc/realtime/pipeline.py
+index 92e77b9..aefc07e 100644
+--- a/rvc/realtime/pipeline.py
++++ b/rvc/realtime/pipeline.py
+@@ -164,6 +164,10 @@ class Realtime_Pipeline:
+                 device=self.device,
+                 sample_rate=self.sample_rate,
+                 hop_size=self.window,
++                # The high-register corrector is an offline two-pass method
++                # (numpy/librosa) and this path swaps infer_from_audio for a
++                # tensor-based variant, so it stays disabled here.
++                high_register={"enabled": False},
+             )
+ 
+             f0_model.model.cents_mapping = torch.from_numpy(
+diff --git a/rvc/train/extract/extract.py b/rvc/train/extract/extract.py
+index 4c628b6..63ff15b 100644
+--- a/rvc/train/extract/extract.py
++++ b/rvc/train/extract/extract.py
+@@ -16,7 +16,7 @@ sys.path.append(os.path.join(now_dir))
+ # Zluda hijack
+ import rvc.lib.zluda
+ from rvc.configs.config import Config
+-from rvc.lib.predictors.f0 import CREPE, FCPE, RMVPE
++from rvc.lib.predictors.f0 import CREPE, FCPE, RMVPE, load_high_register_settings
+ from rvc.lib.utils import load_audio_16k, load_embedding
+ from rvc.train.extract.preparing_files import generate_config, generate_filelist
+ 
+@@ -42,10 +42,15 @@ class FeatureInput:
+         elif f0_method == "rmvpe":
+             # Training labels must be the TRUE pitch, never fold-mode values
+             # (fold is an inference-side trick for models trained on stock
+-            # octave-folded labels). Only relevant when RMVPE_HIGH_FIX=1.
+-            os.environ.setdefault("RMVPE_HIGH_MODE", "true")
++            # octave-folded labels). Only relevant when the corrector is
++            # enabled in assets/config.json.
++            high_register = load_high_register_settings()
++            high_register["mode"] = "true_pitch"
+             self.model = RMVPE(
+-                device=self.device, sample_rate=self.sample_rate, hop_size=self.hop_size
++                device=self.device,
++                sample_rate=self.sample_rate,
++                hop_size=self.hop_size,
++                high_register=high_register,
+             )
+         elif f0_method == "fcpe":
+             self.model = FCPE(
+diff --git a/tabs/settings/sections/rmvpe_high_register.py b/tabs/settings/sections/rmvpe_high_register.py
+new file mode 100644
+index 0000000..6a2c84e
+--- /dev/null
++++ b/tabs/settings/sections/rmvpe_high_register.py
+@@ -0,0 +1,85 @@
++import os
++import sys
++import json
++import gradio as gr
++from assets.i18n.i18n import I18nAuto
++
++now_dir = os.getcwd()
++sys.path.append(now_dir)
++
++i18n = I18nAuto()
++config_file = os.path.join(now_dir, "assets", "config.json")
++
++# Keep in sync with HIGH_REGISTER_DEFAULTS in rvc/lib/predictors/f0.py
++DEFAULTS = {"enabled": False, "mode": "true_pitch", "f0_ceil": 1250}
++MODES = ["true_pitch", "fold"]
++F0_CEIL_RANGE = (1000, 2000)
++
++
++def load_config_high_register():
++    with open(config_file, "r", encoding="utf8") as f:
++        cfg = json.load(f)
++    section = cfg.get("rmvpe_high_register")
++    settings = {**DEFAULTS, **(section if isinstance(section, dict) else {})}
++    # Sanitize hand-edited values so the UI always gets something valid.
++    if settings["mode"] not in MODES:
++        settings["mode"] = DEFAULTS["mode"]
++    try:
++        settings["f0_ceil"] = min(
++            max(float(settings["f0_ceil"]), F0_CEIL_RANGE[0]), F0_CEIL_RANGE[1]
++        )
++    except (TypeError, ValueError):
++        settings["f0_ceil"] = DEFAULTS["f0_ceil"]
++    settings["enabled"] = bool(settings["enabled"])
++    return settings
++
++
++def save_config_high_register(enabled, mode, f0_ceil):
++    with open(config_file, "r", encoding="utf8") as f:
++        cfg = json.load(f)
++    cfg["rmvpe_high_register"] = {
++        "enabled": bool(enabled),
++        "mode": mode if mode in MODES else DEFAULTS["mode"],
++        "f0_ceil": float(f0_ceil),
++    }
++    with open(config_file, "w", encoding="utf8") as f:
++        json.dump(cfg, f, indent=2)
++
++
++def rmvpe_high_register_tab():
++    settings = load_config_high_register()
++    with gr.Accordion(i18n("RMVPE high-register correction"), open=False):
++        enabled = gr.Checkbox(
++            label=i18n("Enable RMVPE high-register correction"),
++            info=i18n(
++                "Fixes the octave errors rmvpe.pt makes above ~1040 Hz (flutes, high strings, whistle register) with a second pass on octave-down-resampled audio. Off by default; when disabled RMVPE behaves exactly as before."
++            ),
++            value=settings["enabled"],
++            interactive=True,
++        )
++        mode = gr.Radio(
++            label=i18n("Correction mode"),
++            info=i18n(
++                "true_pitch writes the real pitch, capped at the F0 ceiling. fold only repairs wrong-octave frames using half-pitch drives; use it with models trained on uncorrected labels to keep their timbre."
++            ),
++            choices=MODES,
++            value=settings["mode"],
++            interactive=True,
++        )
++        f0_ceil = gr.Slider(
++            label=i18n("F0 ceiling (Hz)"),
++            info=i18n(
++                "Highest pitch written in true_pitch mode. Models trained on stock RMVPE labels cannot synthesize above ~1250 Hz; raise it only for models trained with the correction enabled."
++            ),
++            minimum=F0_CEIL_RANGE[0],
++            maximum=F0_CEIL_RANGE[1],
++            step=10,
++            value=settings["f0_ceil"],
++            interactive=True,
++        )
++        for component in (enabled, mode, f0_ceil):
++            component.change(
++                fn=save_config_high_register,
++                inputs=[enabled, mode, f0_ceil],
++                outputs=[],
++            )
+diff --git a/tabs/settings/settings.py b/tabs/settings/settings.py
+index ff8327e..95e32ff 100644
+--- a/tabs/settings/settings.py
++++ b/tabs/settings/settings.py
+@@ -18,6 +18,7 @@ from tabs.settings.sections.restart import restart_tab
+ from tabs.settings.sections.model_author import model_author_tab
+ from tabs.settings.sections.precision import precision_tab
+ from tabs.settings.sections.filter import filter_tab, get_filter_trigger
++from tabs.settings.sections.rmvpe_high_register import rmvpe_high_register_tab
+ 
+ 
+ def settings_tab(filter_state_trigger=None):
+@@ -33,6 +34,7 @@ def settings_tab(filter_state_trigger=None):
+             outputs=[filter_state_trigger],
+             show_progress=False,
+         )
++        rmvpe_high_register_tab()
+         presence_tab()
+         realtime_audio_tab()
+         theme_tab()
+-- 
+2.34.1
+

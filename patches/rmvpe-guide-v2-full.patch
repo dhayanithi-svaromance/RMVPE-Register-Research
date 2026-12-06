@@ -1,0 +1,552 @@
+diff --git a/assets/config_template.json b/assets/config_template.json
+index d797bab4..caec2502 100644
+--- a/assets/config_template.json
++++ b/assets/config_template.json
+@@ -13,9 +13,11 @@
+   "model_author": "None",
+   "precision": "fp16",
+   "rmvpe_high_register": {
+-    "enabled": false,
++    "enabled": true,
+     "mode": "true_pitch",
+-    "f0_ceil": 1250
++    "f0_ceil": 2000,
++    "guide_max_factor": 4,
++    "low_enabled": false
+   },
+   "realtime": {
+     "input_device": "",
+@@ -27,4 +29,4 @@
+     "client_output_device": "",
+     "client_monitor_device": ""
+   }
+-}
++}
+\ No newline at end of file
+diff --git a/core.py b/core.py
+index 4f84176d..9e752440 100644
+--- a/core.py
++++ b/core.py
+@@ -14,6 +14,20 @@ sys.path.append(now_dir)
+ current_script_directory = os.path.dirname(os.path.realpath(__file__))
+ logs_path = os.path.join(current_script_directory, "logs")
+ 
++# The CLI must self-heal the runtime config the same way app.py does. Without
++# this, a fresh clone has no assets/config.json (it is gitignored), so
++# load_high_register_settings() falls back to enabled=False and every note
++# above ~1040 Hz is rendered an octave flat - with no error.
++import shutil
++
++_CONFIG_PATH = os.path.join(current_script_directory, "assets", "config.json")
++_CONFIG_TEMPLATE_PATH = os.path.join(
++    current_script_directory, "assets", "config_template.json"
++)
++if not os.path.exists(_CONFIG_PATH) and os.path.exists(_CONFIG_TEMPLATE_PATH):
++    print("Config file not found. Creating fresh from template.")
++    shutil.copy(_CONFIG_TEMPLATE_PATH, _CONFIG_PATH)
++
+ from rvc.lib.tools.analyzer import analyze_audio
+ from rvc.lib.tools.launch_tensorboard import launch_tensorboard_pipeline
+ from rvc.lib.tools.model_download import model_download_pipeline
+diff --git a/rvc/infer/infer.py b/rvc/infer/infer.py
+index a22da3d7..f3e68435 100644
+--- a/rvc/infer/infer.py
++++ b/rvc/infer/infer.py
+@@ -340,7 +340,12 @@ class VoiceConverter:
+                 **kwargs,
+             )
+ 
+-        sf.write(audio_output_path, audio_opt, self.tgt_sr, format="WAV")
++        # audio_opt is float32 all the way through the pipeline, so FLOAT is a
++        # lossless write; PCM_24 would quantise at the very last step. Change to
++        # "PCM_24" if a downstream tool cannot read 32-bit float WAV.
++        sf.write(
++            audio_output_path, audio_opt, self.tgt_sr, format="WAV", subtype="FLOAT"
++        )
+         output_path_format = audio_output_path.replace(
+             ".wav", f".{export_format.lower()}"
+         )
+@@ -377,6 +382,8 @@ class VoiceConverter:
+                 pid_file.write(str(pid))
+             start_time = time.time()
+             print(f"Converting audio batch '{audio_input_paths}'...")
++            # batch-infer used to fail at the write, AFTER doing all the work
++            os.makedirs(audio_output_path, exist_ok=True)
+             audio_files = [
+                 f
+                 for f in os.listdir(audio_input_paths)
+diff --git a/rvc/infer/pipeline.py b/rvc/infer/pipeline.py
+index e98a101e..71c92dba 100644
+--- a/rvc/infer/pipeline.py
++++ b/rvc/infer/pipeline.py
+@@ -2,7 +2,6 @@ import os
+ import sys
+ import torch
+ import torch.nn.functional as F
+-import torchcrepe
+ import faiss
+ import librosa
+ import numpy as np
+diff --git a/rvc/lib/algorithm/generators/refinegan.py b/rvc/lib/algorithm/generators/refinegan.py
+index eca303ca..31f25184 100644
+--- a/rvc/lib/algorithm/generators/refinegan.py
++++ b/rvc/lib/algorithm/generators/refinegan.py
+@@ -256,7 +256,7 @@ class SineGenerator(nn.Module):
+ 
+             uv = self._f02uv(f0)
+ 
+-            noise_amp = uv * self.noise_std + (1 - uv) * self.sine_amp / 3
++            noise_amp = uv * self.noise_std
+             noise = noise_amp * torch.randn_like(sine_waves)
+ 
+             sine_waves = sine_waves * uv + noise
+diff --git a/rvc/lib/predictors/f0.py b/rvc/lib/predictors/f0.py
+index 6a8fceaf..a9ad26eb 100644
+--- a/rvc/lib/predictors/f0.py
++++ b/rvc/lib/predictors/f0.py
+@@ -1,16 +1,36 @@
+ import os
+ import json
+ import torch
+-
+-from rvc.lib.predictors.RMVPE import RMVPE0Predictor
+-from torchfcpe import spawn_infer_model_from_pt
+-import torchcrepe
+ import numpy as np
+ import librosa
+ 
++from rvc.lib.predictors.RMVPE import RMVPE0Predictor
++
+ # Defaults for the "rmvpe_high_register" section of assets/config.json
+ # (edited from the Settings tab; see assets/config_template.json).
+-HIGH_REGISTER_DEFAULTS = {"enabled": False, "mode": "true_pitch", "f0_ceil": 1250.0}
++HIGH_REGISTER_DEFAULTS = {
++    "enabled": False,
++    "mode": "true_pitch",
++    "f0_ceil": 1250.0,
++    # Highest slow-guide factor to consult. 4 keeps the original two-pass
++    # behaviour (usable to ~2 kHz, enough for voice and flute). 8 adds a
++    # further octave-down pass and is required for instruments that play
++    # above rmvpe's 2005 Hz grid - violin reaches E7 at 2637 Hz, where the
++    # x2 guide itself reads f/2 and the correction silently fails.
++    "guide_max_factor": 4,  # 8 or 16 to reach above rmvpe's 2005 Hz grid
++    # --- low-register corrector (AI Council v3); acts only below low_stock_max ---
++    "low_enabled": False,
++    "low_ceil": 150.0,
++    "low_stock_max": 262.0,
++    "low_replace_max": 65.0,
++    "low_gate": 150.0,
++    "low_fill_min_run": 8,
++    "low_fill_min_run_anchorless": 15,
++    "low_fill_rms_db": -12.0,
++    "low_comb_abs": 10000.0,
++    "low_stability_cents": 40.0,
++    "low_solo_max": 65.0,
++}
+ 
+ 
+ def load_high_register_settings():
+@@ -27,6 +47,29 @@ def load_high_register_settings():
+     return settings
+ 
+ 
++import scipy.signal as _sps
++
++
++def _contiguous_runs(mask):
++    runs, start = [], None
++    for i, v in enumerate(mask):
++        if v and start is None:
++            start = i
++        if not v and start is not None:
++            runs.append((start, i))
++            start = None
++    if start is not None:
++        runs.append((start, len(mask)))
++    return runs
++
++
++def _frame_rms(x, n, hop, win=320):
++    yp = np.pad(np.asarray(x, np.float64), (0, win))
++    return np.sqrt(
++        np.array([np.mean(yp[i * hop : i * hop + win] ** 2) for i in range(n)]) + 1e-12
++    )
++
++
+ class RMVPE:
+     def __init__(
+         self,
+@@ -55,8 +98,57 @@ class RMVPE:
+         f0 = self.model.infer_from_audio(x, thred=filter_radius)
+         if self.high_register["enabled"]:
+             f0 = self._fix_high_register(x, f0, filter_radius)
++        if self.high_register.get("low_enabled", False):
++            f0 = self._fix_low_register(x, f0, filter_radius)
+         return f0
+ 
++    def _wide_guides(self, x, normal, thred, gate=150.0):
++        """Consensus across several octave-down passes.
++
++        rmvpe's own pitch grid ends at 2005 Hz, so for a note above that every
++        pass that still lands above the grid reads a sub-harmonic. Slowing the
++        audio by 4x or 8x brings such a note back into the register where rmvpe
++        is accurate (measured: 2637 Hz reads to 1 cent via the x4 pass, 3951 Hz
++        via x8). Per frame we take the largest group of guides that agree with
++        each other, which rejects a pass that has fallen an octave."""
++        n = len(normal)
++        cap = int(self.high_register.get("guide_max_factor", 4))
++        factors = [f for f in (2, 4, 8, 16) if f <= cap]
++        guides = [self._slow_guide(x, n, thred, f) for f in factors]
++        G = np.vstack(guides)
++
++        # A guide is only believable if it is a HARMONIC RELATIVE of the normal
++        # pass: rmvpe's errors are f/2, f/3 and f/4, so a valid correction is
++        # 1x, 2x, 3x or 4x what the normal pass said. Anything else is the slowed
++        # pass having locked onto noise - which is exactly what happens low down,
++        # where slowing a 65 Hz note by 8 puts it at 8 Hz, under rmvpe's floor,
++        # and two bad passes can then agree with each other on nonsense.
++        nv = normal > 0
++        ratio = np.where(
++            nv & (G > 0), G / np.where(nv, np.maximum(normal, 1e-9), 1.0), 0.0
++        )
++        ok = np.zeros_like(G, dtype=bool)
++        for mult in (1.0, 2.0, 3.0, 4.0):
++            ok |= (ratio > 0) & (
++                np.abs(1200.0 * np.log2(np.where(ratio > 0, ratio, 1.0) / mult)) < gate
++            )
++
++        # among the believable guides, take the largest group that agree
++        out = np.zeros(n, dtype=float)
++        Gm = np.where(ok, G, 0.0)
++        pos = Gm > 0
++        safe = np.where(pos, Gm, 1.0)
++        cents = np.abs(1200.0 * np.log2(safe[:, None, :] / safe[None, :, :]))
++        agree = (cents < gate) & pos[:, None, :] & pos[None, :, :]
++        counts = agree.sum(axis=1)
++        pick = np.argmax(counts, axis=0)
++        idx = np.arange(n)
++        sel = agree[pick, :, idx].T
++        tot = sel.sum(axis=0)
++        good = tot > 0
++        out[good] = (np.where(sel, Gm, 0.0).sum(axis=0)[good]) / tot[good]
++        return out
++
+     def _fix_high_register(self, x, normal, thred, gate=150.0):
+         # rmvpe.pt cannot track fundamentals above ~1040 Hz: its training data
+         # (vocal pitch corpora) tops out near C6, so for higher notes the
+@@ -72,14 +164,31 @@ class RMVPE:
+         # wrong-pitch-class frames, using half the true pitch so every drive
+         # stays in the model's trained register.
+         ceil = float(self.high_register["f0_ceil"])
+-        guide = self._half_speed_guide(x, len(normal), thred)
++        wide = int(self.high_register.get("guide_max_factor", 4)) >= 8
++        guide = (
++            self._wide_guides(x, normal, thred, gate)
++            if wide
++            else self._slow_guide(x, len(normal), thred, 2)
++        )
++        # The half-speed pass has a blind spot of its own: on some instrument
++        # timbres (measured on bansuri samples at 1109-1319 Hz) it returns f/4,
++        # so both passes agree on the wrong octave and nothing is corrected. A
++        # quarter-speed pass reads those notes correctly. It is consulted only
++        # where the half-speed guide merely agrees with the normal pass and the
++        # doubled pitch would be >= 1000 Hz, so it can never touch frames below
++        # the register where stock rmvpe is trustworthy.
++        nv = normal > 0
++        agree_half = nv & (self._cents(normal, guide) < gate)
++        deep = agree_half & (2.0 * normal >= 1000.0)
++        if np.any(deep) and not wide:
++            guide4 = self._slow_guide(x, len(normal), thred, 4)
++            override = deep & (self._cents(2.0 * normal, guide4) < gate)
++            guide = np.where(override, guide4, guide)
+         out = normal.copy()
+-        nv, gv = normal > 0, guide > 0
++        gv = guide > 0
+         both = nv & gv
+-        c_keep = np.full(len(normal), 1e9)
+-        c_double = np.full(len(normal), 1e9)
+-        c_keep[both] = np.abs(1200.0 * np.log2(normal[both] / guide[both]))
+-        c_double[both] = np.abs(1200.0 * np.log2(2.0 * normal[both] / guide[both]))
++        c_keep = self._cents(normal, guide)
++        c_double = self._cents(2.0 * normal, guide)
+         agree = both & (c_keep < gate)
+         cand_dbl = both & ~agree & (c_double < gate)
+         if self.high_register["mode"] == "fold":
+@@ -96,16 +205,34 @@ class RMVPE:
+         out[filled] = guide[filled]
+         return out
+ 
+-    def _half_speed_guide(self, x, n_target, thred):
++    @staticmethod
++    def _cents(a, b):
++        # |cents| between two f0 arrays; 1e9 where either side is unvoiced
++        out = np.full(len(a), 1e9)
++        ok = (a > 0) & (b > 0)
++        out[ok] = np.abs(1200.0 * np.log2(a[ok] / b[ok]))
++        return out
++
++    def _slow_guide(self, x, n_target, thred, factor):
++        # rmvpe pass on audio slowed down `factor` times (resampled up and
++        # relabelled at the original rate), mapped back to the normal frame
++        # grid and multiplied by `factor` to recover the original pitch.
+         y = np.asarray(x, dtype=np.float32)
+         y2 = librosa.resample(
+             y,
+             orig_sr=self.sample_rate,
+-            target_sr=2 * self.sample_rate,
++            target_sr=int(round(factor * self.sample_rate)),
+             res_type="soxr_vhq",
+         )
++        # Speed-up guides (factor < 1) shorten the audio; on a short slice the
++        # result can fall below rmvpe's minimum input length and crash its mel
++        # padding. Zero-pad to a safe floor - the frame mapping below only
++        # indexes the real content, so the silent tail is never read.
++        min_len = 8192
++        if len(y2) < min_len:
++            y2 = np.pad(y2, (0, min_len - len(y2)))
+         f0h = self.model.infer_from_audio(y2, thred=thred)
+-        pos = np.arange(n_target) * 2.0
++        pos = np.arange(n_target) * float(factor)
+         j0 = np.minimum(np.floor(pos).astype(int), len(f0h) - 1)
+         j1 = np.minimum(j0 + 1, len(f0h) - 1)
+         w = pos - np.floor(pos)
+@@ -114,7 +241,139 @@ class RMVPE:
+         lg0 = np.log2(np.where(f0h[j0] > 0, f0h[j0], 1.0))
+         lg1 = np.log2(np.where(f0h[j1] > 0, f0h[j1], 1.0))
+         lg = (1 - w) * lg0 + w * lg1
+-        return np.where(voiced, 2.0 ** (lg + 1.0), 0.0)
++        return np.where(voiced, 2.0 ** (lg + np.log2(factor)), 0.0)
++
++    def _guide_stable(self, g):
++        d = np.full(len(g), np.inf)
++        ok = (g[1:] > 0) & (g[:-1] > 0)
++        d[1:][ok] = np.abs(1200.0 * np.log2(g[1:][ok] / g[:-1][ok]))
++        med = _sps.medfilt(np.where(np.isfinite(d), d, 1e6), 5)
++        return (g > 0) & (med < float(self.high_register["low_stability_cents"]))
++
++    def _comb_abs(self, x, i0, i1, g_med):
++        # harmonic-comb score of the ORIGINAL audio at candidate pitch g_med,
++        # relative to the spectral floor. Real periodic low tones score >4.6e5,
++        # every measured noise trap <1.7e3.
++        if g_med <= 0:
++            return 0.0
++        sr, hop = self.sample_rate, self.hop_size
++        need = int(max(0.25, 8.0 / g_med) * sr)
++        c = (i0 + i1) // 2 * hop
++        a, b = max(0, c - need // 2), min(len(x), c + need // 2)
++        if b - a < need:
++            a, b = max(0, b - need), min(len(x), a + need)
++        seg = np.asarray(x[a:b], np.float64)
++        if len(seg) < need:
++            return 0.0
++        seg = seg * np.hanning(len(seg))
++        nfft = 4 * (1 << int(np.ceil(np.log2(len(seg)))))
++        S = np.abs(np.fft.rfft(seg, nfft))
++        fr = np.fft.rfftfreq(nfft, 1 / sr)
++
++        def bp(f):
++            i = (fr > 0.97 * f) & (fr < 1.03 * f)
++            return float(S[i].max()) if i.any() else 0.0
++
++        score = sum(bp(k * g_med) for k in range(1, 7))
++        floor = float(np.median(S[(fr > 25) & (fr < 2000)])) + 1e-12
++        return score / floor
++
++    def _comb_contrast(self, x, i0, i1, g_med, f_med, div):
++        # for octave-LOWERING writes on voiced frames: does the original audio
++        # carry the sub-slot series of g_med not explained by f_med?
++        if g_med <= 0 or f_med <= 0:
++            return False
++        sr, hop = self.sample_rate, self.hop_size
++        need = int(max(0.15, 8.0 / g_med) * sr)
++        c = (i0 + i1) // 2 * hop
++        a, b = max(0, c - need // 2), min(len(x), c + need // 2)
++        if b - a < need:
++            a, b = max(0, b - need), min(len(x), a + need)
++        seg = np.asarray(x[a:b], np.float64)
++        if len(seg) < need:
++            return False
++        seg = seg * np.hanning(len(seg))
++        nfft = 4 * (1 << int(np.ceil(np.log2(len(seg)))))
++        S = np.abs(np.fft.rfft(seg, nfft))
++        fr = np.fft.rfftfreq(nfft, 1 / sr)
++
++        def bp(f):
++            i = (fr > 0.97 * f) & (fr < 1.03 * f)
++            return float(S[i].max()) if i.any() else 0.0
++
++        marker = sum(bp(k * g_med) for k in range(1, 4 * div + 1) if k % div != 0)
++        base = sum(bp(k * f_med) for k in range(1, 5)) + 1e-9
++        return marker >= 0.15 * base
++
++    def _fix_low_register(self, x, normal, thred):
++        hr = self.high_register
++        gate = float(hr["low_gate"])
++        CEIL = float(hr["low_ceil"])
++        SMAX = float(hr["low_stock_max"])
++        n = len(normal)
++        nv = normal > 0
++        if not (np.any(~nv) or np.any(nv & (normal < SMAX))):
++            return normal
++        g2 = self._slow_guide(x, n, thred, 0.5)
++        g2 = np.where(g2 < CEIL, g2, 0.0)
++        g4 = self._slow_guide(x, n, thred, 0.25)
++        g4 = np.where(g4 < CEIL, g4, 0.0)
++        dual = (g2 > 0) & (g4 > 0) & (self._cents(g2, g4) < gate)
++        solo = (~dual) & (g2 <= 0) & (g4 > 0) & (g4 < float(hr["low_solo_max"]))
++        gs = np.where(dual, np.sqrt(np.maximum(g2, 1e-12) * np.maximum(g4, 1e-12)), 0.0)
++        gs = np.where(solo, g4, gs)
++        out = normal.copy()
++        # ---- voiced frames: octave-class repair (dual evidence only) ----
++        g = np.where(dual, gs, 0.0)
++        exam_v = nv & (normal < SMAX)
++        agree = exam_v & (self._cents(normal, g) < gate)
++        rem = exam_v & (g > 0) & ~agree
++        dbl = rem & (self._cents(2.0 * normal, g) < gate) & (2.0 * normal < CEIL)
++        halve = rem & ~dbl & (self._cents(normal / 2.0, g) < gate)
++        third = rem & ~dbl & ~halve & (self._cents(normal / 3.0, g) < gate)
++        quart = rem & ~dbl & ~halve & ~third & (self._cents(normal / 4.0, g) < gate)
++        for mask, div in ((halve, 2), (third, 3), (quart, 4)):
++            for i0, i1 in _contiguous_runs(mask):
++                med = float(np.median(normal[i0:i1]))
++                if not self._comb_contrast(x, i0, i1, med / div, med, div):
++                    mask[i0:i1] = False
++        replace = (
++            rem
++            & ~dbl
++            & ~halve
++            & ~third
++            & ~quart
++            & (g <= float(hr["low_replace_max"]))
++            & self._guide_stable(g)
++        )
++        # ---- unvoiced frames: verified fill (dual or sub-65Hz solo) ----
++        stab = self._guide_stable(gs)
++        rms = _frame_rms(x, n, self.hop_size)
++        anchor_ok = int(np.count_nonzero(nv)) >= 20
++        if anchor_ok:
++            lvl = float(np.median(rms[nv])) * 10 ** (
++                float(hr["low_fill_rms_db"]) / 20.0
++            )
++            min_run = int(hr["low_fill_min_run"])
++        else:
++            lvl = max(1e-4, float(np.percentile(rms, 95)) * 10 ** (-25.0 / 20.0))
++            min_run = int(hr["low_fill_min_run_anchorless"])
++        cand = (~nv) & (gs > 0) & stab & (rms >= lvl)
++        fill = np.zeros(n, bool)
++        for i0, i1 in _contiguous_runs(cand):
++            if i1 - i0 < min_run:
++                continue
++            if self._comb_abs(x, i0, i1, float(np.median(gs[i0:i1]))) >= float(
++                hr["low_comb_abs"]
++            ):
++                fill[i0:i1] = True
++        out[dbl] = 2.0 * normal[dbl]
++        out[halve] = normal[halve] / 2.0
++        out[third] = normal[third] / 3.0
++        out[quart] = normal[quart] / 4.0
++        out[replace] = g[replace]
++        out[fill] = gs[fill]
++        return out
+ 
+ 
+ class CREPE:
+@@ -124,6 +383,8 @@ class CREPE:
+         self.hop_size = hop_size
+ 
+     def get_f0(self, x, f0_min=50, f0_max=1100, p_len=None, model="full"):
++        import torchcrepe
++
+         if p_len is None:
+             p_len = x.shape[0] // self.hop_size
+ 
+@@ -153,6 +414,8 @@ class CREPE:
+ 
+ class FCPE:
+     def __init__(self, device, sample_rate=16000, hop_size=160):
++        from torchfcpe import spawn_infer_model_from_pt
++
+         self.device = device
+         self.sample_rate = sample_rate
+         self.hop_size = hop_size
+diff --git a/rvc/train/extract/extract.py b/rvc/train/extract/extract.py
+index 63ff15bb..844de663 100644
+--- a/rvc/train/extract/extract.py
++++ b/rvc/train/extract/extract.py
+@@ -45,6 +45,7 @@ class FeatureInput:
+             # octave-folded labels). Only relevant when the corrector is
+             # enabled in assets/config.json.
+             high_register = load_high_register_settings()
++            high_register["enabled"] = True
+             high_register["mode"] = "true_pitch"
+             self.model = RMVPE(
+                 device=self.device,
+diff --git a/rvc/train/process/extract_index.py b/rvc/train/process/extract_index.py
+index 7617173d..398b24a4 100644
+--- a/rvc/train/process/extract_index.py
++++ b/rvc/train/process/extract_index.py
+@@ -31,8 +31,14 @@ else:
+ 
+     for name in listdir_res:
+         file_path = os.path.join(feature_dir, name)
+-        phone = np.load(file_path)
+-        npys.append(phone)
++        try:
++            phone = np.load(file_path)
++            if phone.ndim == 2 and phone.shape[1] == 768:
++                npys.append(phone)
++            else:
++                print(f"Warning: skipping malformed feature file {name} with shape {phone.shape}")
++        except Exception as e:
++            print(f"Warning: skipping unreadable/corrupted feature file {name}: {e}")
+ 
+     if not npys:
+         print(
+diff --git a/tabs/settings/sections/rmvpe_high_register.py b/tabs/settings/sections/rmvpe_high_register.py
+index 6a2c84e1..c09f207b 100644
+--- a/tabs/settings/sections/rmvpe_high_register.py
++++ b/tabs/settings/sections/rmvpe_high_register.py
+@@ -11,9 +11,12 @@ i18n = I18nAuto()
+ config_file = os.path.join(now_dir, "assets", "config.json")
+ 
+ # Keep in sync with HIGH_REGISTER_DEFAULTS in rvc/lib/predictors/f0.py
+-DEFAULTS = {"enabled": False, "mode": "true_pitch", "f0_ceil": 1250}
++DEFAULTS = {"enabled": False, "mode": "true_pitch", "f0_ceil": 1250, "guide_max_factor": 4}
+ MODES = ["true_pitch", "fold"]
+-F0_CEIL_RANGE = (1000, 2000)
++# How far down the audio may be slowed to read a note. 4 covers up to ~2 kHz
++# (rmvpe's own grid limit); 8 and 16 reach C7 and C8. Deeper costs extraction time.
++GUIDE_FACTORS = [4, 8, 16]
++F0_CEIL_RANGE = (1000, 5000)
+ 
+ 
+ def load_config_high_register():
+@@ -30,17 +33,27 @@ def load_config_high_register():
+         )
+     except (TypeError, ValueError):
+         settings["f0_ceil"] = DEFAULTS["f0_ceil"]
++    try:
++        settings["guide_max_factor"] = int(settings["guide_max_factor"])
++        if settings["guide_max_factor"] not in GUIDE_FACTORS:
++            settings["guide_max_factor"] = DEFAULTS["guide_max_factor"]
++    except (TypeError, ValueError, KeyError):
++        settings["guide_max_factor"] = DEFAULTS["guide_max_factor"]
+     settings["enabled"] = bool(settings["enabled"])
+     return settings
+ 
+ 
+-def save_config_high_register(enabled, mode, f0_ceil):
++def save_config_high_register(enabled, mode, f0_ceil, guide_max_factor):
+     with open(config_file, "r", encoding="utf8") as f:
+         cfg = json.load(f)
+     cfg["rmvpe_high_register"] = {
+         "enabled": bool(enabled),
+         "mode": mode if mode in MODES else DEFAULTS["mode"],
+         "f0_ceil": float(f0_ceil),
++        # must be written back too - omitting it silently reset the range
++        "guide_max_factor": int(guide_max_factor)
++        if int(guide_max_factor) in GUIDE_FACTORS
++        else DEFAULTS["guide_max_factor"],
+     }
+     with open(config_file, "w", encoding="utf8") as f:
+         json.dump(cfg, f, indent=2)

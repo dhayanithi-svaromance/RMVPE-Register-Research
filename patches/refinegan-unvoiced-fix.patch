@@ -1,0 +1,19 @@
+commit 6c308bc99e2e23f1120946c00f000ead36247722
+Author: dhayanithi-svaromance <dhayanithi-svaromance@users.noreply.github.com>
+Date:   Mon Aug 31 00:27:07 2026 +0530
+
+    fix(refinegan): eliminate unvoiced noise hallucination during rests in SineGenerator
+
+diff --git a/rvc/lib/algorithm/generators/refinegan.py b/rvc/lib/algorithm/generators/refinegan.py
+index eca303ca..31f25184 100644
+--- a/rvc/lib/algorithm/generators/refinegan.py
++++ b/rvc/lib/algorithm/generators/refinegan.py
+@@ -256,7 +256,7 @@ class SineGenerator(nn.Module):
+ 
+             uv = self._f02uv(f0)
+ 
+-            noise_amp = uv * self.noise_std + (1 - uv) * self.sine_amp / 3
++            noise_amp = uv * self.noise_std
+             noise = noise_amp * torch.randn_like(sine_waves)
+ 
+             sine_waves = sine_waves * uv + noise
